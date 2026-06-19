@@ -58,11 +58,22 @@ LedgerLens detects wash trading and artificial volume on the Stellar Decentralis
 ### `initialize(admin: Address, service: Address)`
 One-time setup. Sets the admin (who can rotate the service address) and the LedgerLens off-chain service account authorised to submit scores.
 
-### `submit_score(wallet: Address, asset_pair: Symbol, score: u32, benford_flag: bool, ml_flag: bool, timestamp: u64, confidence: u32)`
-Called by the authorised LedgerLens off-chain service to register a computed risk score on-chain. Requires authorization from the configured LedgerLens service account. `score` and `confidence` must be in the range 0-100.
+### `submit_score(signers: Vec<Address>, wallet: Address, asset_pair: Symbol, score: u32, benford_flag: bool, ml_flag: bool, timestamp: u64, confidence: u32, model_version: u32, attestation: Option<ScoreAttestation>)`
+Called by the authorised LedgerLens off-chain service to register a computed risk score on-chain. Requires authorization from the configured LedgerLens service account (or, under the M-of-N multisig model, from `threshold` of the listed `signers`). `score` and `confidence` must be in the range 0-100. `attestation` is required once `set_service_pubkey` has been configured — see [Score Attestation](#score-attestation).
 
 ### `get_score(wallet: Address, asset_pair: Symbol) -> RiskScore`
 Read-only function callable by any Soroban contract. Returns the most recent LedgerLens risk score and metadata for a given wallet and asset pair.
+
+### `get_score_count(wallet: Address, asset_pair: Symbol) -> u32`
+Read-only function callable by any account or contract. Returns the total number of score submissions ever recorded for `wallet` / `asset_pair`. Unlike `get_score_history` (which caps at `HISTORY_MAX_DEPTH`), this counter is never truncated, giving off-chain services a cheap O(1) signal to distinguish newly monitored wallets from those with a long history.
+
+### `set_history_max_depth(depth: u32)`
+Admin-only. Sets the maximum number of entries retained in the per-wallet / per-asset-pair score history ring buffer. `depth` must be in the range `[1, 50]`; values outside this range are rejected with `InvalidHistoryDepth`. Defaults to `10` until configured.
+
+**Lazy-truncation behaviour:** reducing the depth does not remove existing entries immediately. Entries beyond the new cap remain in the ring until the next `submit_score` (or `submit_scores_batch`) call for that pair triggers the eviction loop, at which point the ring is trimmed in a single pass. Off-chain consumers reading `get_score_history` between the depth change and the next submission may temporarily observe more entries than the new cap.
+
+### `get_history_max_depth() -> u32`
+Read-only. Returns the current ring-buffer depth. Defaults to `10` until the admin sets one explicitly.
 
 ### `set_service(new_service: Address)`
 Rotates the authorised off-chain scoring service address. Admin only.
@@ -81,6 +92,14 @@ Sets the weight used for `asset_pair` in the aggregate risk computation. Default
 
 ### `get_pair_weight(asset_pair: Symbol) -> u32`
 Read-only lookup of the configured weight for `asset_pair`.
+
+### `submit_scores_batch(submissions: Vec<ScoreSubmission>) -> BatchResult`
+
+Called by the authorised LedgerLens off-chain service to register multiple risk scores in a single invocation. The service account authorises once for the whole batch.
+
+Returns a `BatchResult` containing per-entry outcomes so the caller knows exactly which entries succeeded and why any failed. Entries with out-of-range `score` (>100) or `confidence` (>100), zero `timestamp`, or that arrive before the submission cooldown has elapsed, are recorded as rejected with an appropriate `rejection_code`.
+
+**ABI change in contract version 2:** The return type changed from `u32` (count of accepted entries) to the structured `BatchResult`. Callers built against the old ABI must regenerate their client bindings.
 
 ### `query_risk_gate(wallet: Address, asset_pair: Symbol, gate_threshold: u32) -> bool`
 The cross-contract integration primitive. Returns `true` when the wallet's score is **strictly below** `gate_threshold` (safe to proceed), and `false` when the score is `>= gate_threshold` **or no score exists**. It is **infallible** (returns `bool`, never an error), **never panics**, and is **side-effect free** — designed to be called directly from inside another protocol's guard clause. See [Composability](#composability) and [`docs/interface-spec.md`](docs/interface-spec.md).
@@ -112,6 +131,14 @@ Admin-only emergency escape hatch. Immediately clears the stored cooldown deadli
 ### `get_last_submit_time(wallet: Address, asset_pair: Symbol) -> u64`
 Read-only lookup of the ledger timestamp of the last accepted submission for `(wallet, asset_pair)`, or `0` if none has ever been accepted (or it was cleared by `override_rate_limit`).
 
+### `clear_score_history(wallet: Address, asset_pair: Symbol)` ⚠️ irreversible
+Admin only. Permanently erases the score history ring buffer for `wallet` / `asset_pair`. No-op if no history exists. Emits `clr_hist` for the on-chain audit trail. **Keep off-chain backups before calling — this cannot be undone on-chain.**
+
+### `clear_score(wallet: Address, asset_pair: Symbol)` ⚠️ irreversible
+Admin only. Permanently erases the latest score entry for `wallet` / `asset_pair`. After this call, `get_score` returns `ScoreNotFound`. No-op if no score exists. Emits `clr_scr` for the on-chain audit trail. **Keep off-chain backups before calling — this cannot be undone on-chain.**
+### `set_service_pubkey(pubkey: Bytes)` / `get_service_pubkey() -> Bytes`
+Admin sets (or rotates) the off-chain detection pipeline's secp256k1 public key — 33 bytes compressed or 65 bytes uncompressed, rejected otherwise with `InvalidPubkeyLength` — used to verify `ScoreAttestation`s. Once set it cannot be unset, only rotated. `get_service_pubkey` returns `ServicePubkeyNotSet` before one has been configured. See [Score Attestation](#score-attestation).
+
 ### `RiskScore` Structure
 
 ```rust
@@ -140,6 +167,33 @@ pub struct AggregateRiskScore {
     pub last_updated: u64,        // timestamp of the most recently updated pair score
 }
 ```
+
+### `BatchResult` and `BatchEntryResult` Structures
+
+`submit_scores_batch` returns a `BatchResult` that the off-chain API service can inspect to learn which entries succeeded and which were rejected:
+
+```rust
+pub struct BatchEntryResult {
+    pub index: u32,           // zero-based position in the submitted batch
+    pub accepted: bool,       // true if written to storage
+    pub rejection_code: u32,  // 0 if accepted; Error discriminant if rejected
+}
+
+pub struct BatchResult {
+    pub accepted_count: u32,                      // number of entries written to storage
+    pub rejected_count: u32,                      // number of entries rejected
+    pub results: Vec<BatchEntryResult>,            // per-entry outcomes, same order as input
+}
+```
+
+Possible `rejection_code` values (from the `Error` enum):
+
+| Code | Meaning |
+|-----:|---------|
+| 4 | `InvalidScore` — score > 100 |
+| 5 | `InvalidConfidence` — confidence > 100 |
+| 23 | `RateLimitExceeded` — submission cooldown not yet elapsed |
+| 25 | `InvalidTimestamp` — timestamp == 0 |
 
 The weighted average is:
 
@@ -173,6 +227,36 @@ aggregate_score = (60*1 + 65*2 + 70*1) / (1 + 2 + 1)
 A wallet scoring 60-70 on three pairs individually might not breach the per-pair `RiskThreshold` (default 75), but the aggregate view makes the *combined* exposure visible to any contract or dashboard that queries `get_aggregate_score` — without needing to fetch and average every pair manually.
 
 `get_aggregate_score` iterates the wallet's full pair list, so its cost is O(N) in the number of distinct pairs the wallet has scores for. The contract is designed around a practical maximum of `MAX_WALLET_PAIRS` (20) pairs per wallet; this is documented as a constant but not enforced on-chain.
+
+## Error Codes
+
+| Code | Name | When returned |
+|------|------|---------------|
+| 1 | `AlreadyInitialized` | `initialize` called more than once |
+| 2 | `NotInitialized` | Any state-mutating call before `initialize` |
+| 3 | `Unauthorized` | Caller is not the authorised service or admin |
+| 4 | `InvalidScore` | `score` outside 0-100 |
+| 5 | `InvalidConfidence` | `confidence` outside 0-100 |
+| 6 | `ScoreNotFound` | `get_score` / `get_aggregate_score` for an unknown pair |
+| 7 | `ContractPaused` | Submission attempted while admin circuit-breaker is active |
+| 8 | `NoPendingAdminTransfer` | `accept_admin` / `cancel_admin_transfer` with no transfer in flight |
+| 9 | `EmptyBatch` | `submit_scores_batch` called with zero entries |
+| 10 | `BatchTooLarge` | Batch exceeds `MAX_BATCH_SIZE` (20) |
+| 11 | `ArithmeticOverflow` | Weighted aggregate computation overflows |
+| 12 | `UpgradeAlreadyPending` | `propose_upgrade` while a proposal is already pending |
+| 13 | `NoPendingUpgrade` | `execute_upgrade` / `veto_upgrade` / `get_pending_upgrade` with no proposal |
+| 14 | `InsufficientSigners` | Fewer than threshold signers supplied to `submit_score` |
+| 15 | `UnauthorizedSigner` | A supplied signer is not in the service set |
+| 16 | `InvalidThreshold` | `set_service_threshold` given `0` or a value > set size |
+| 17 | `ServiceSetFull` | `add_service_signer` when set already has `MAX_SERVICE_SIGNERS` members |
+| 18 | `SignerAlreadyInSet` | `add_service_signer` with an address already present |
+| 19 | `SignerNotInSet` | `remove_service_signer` with an address not in the set |
+| 20 | `UpgradeNotReady` | `execute_upgrade` before the time-lock has elapsed |
+| 21 | `InvalidUpgradeDelay` | `set_upgrade_delay` value outside `[MIN, MAX]` bounds |
+| 22 | `InvalidStalenessWindow` | `set_staleness_window` called with `0` |
+| 23 | `RateLimitExceeded` | Submission before the per-pair cooldown has elapsed |
+| 24 | `InvalidCooldown` | `set_cooldown` value outside `[MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS]` |
+| 25 | `InvalidTimestamp` | `submit_score` called with `timestamp = 0` |
 
 ## Upgrade Governance
 
@@ -222,6 +306,19 @@ A compromised or malfunctioning off-chain service could otherwise flood the cont
 The cooldown defaults to **1 hour** and is admin-configurable via `set_cooldown`, bounded to `[MIN_COOLDOWN_SECS, MAX_COOLDOWN_SECS]` (1 minute – 24 hours) so the admin can neither disable rate limiting entirely nor lock a pair out indefinitely. For situations that need an immediate re-score (e.g. correcting a known-bad score), the admin can call `override_rate_limit` to clear a specific pair's cooldown rather than lowering the global setting.
 
 Like the upgrade time-lock, the cooldown deadline is computed from `env.ledger().timestamp()` — deterministic and not caller-settable — so it cannot be bypassed by manipulating submission metadata such as the `timestamp` field on `RiskScore` itself.
+
+## Score Attestation
+
+The service account's `require_auth` proves a transaction was sent by the authorised key, but says nothing about whether the score payload inside that transaction matches what the off-chain detection pipeline actually computed — relevant when the service key is held by infrastructure (a relayer, a batching service, a multisig signer) that's trusted to submit transactions but shouldn't be able to silently alter scores in transit.
+
+`submit_score`'s optional `attestation: Option<ScoreAttestation>` closes that gap with a secp256k1 signature over the exact payload:
+
+1. The admin registers the off-chain pipeline's public key via `set_service_pubkey`. Until this is called, `attestation` is ignored entirely and every existing integration keeps working unchanged.
+2. Once a pubkey is configured, every `submit_score` call must carry a valid `ScoreAttestation` — a missing or invalid one is rejected with `InvalidAttestation`. There is no way to turn this back off short of a contract upgrade.
+3. On each call, the contract independently recomputes the SHA-256 commitment over the wallet, asset pair, score fields, this contract's address, and the network id (binding the signature to one deployment on one network), and rejects the call if it disagrees with the attestation's `commitment` field — that field is never trusted as input, only checked.
+4. The signature is then verified via `secp256k1_recover` against the registered pubkey, supporting both compressed and uncompressed key formats.
+
+The full byte layout and verification algorithm are specified in [`docs/attestation-spec.md`](docs/attestation-spec.md).
 
 ## Composability
 
@@ -273,6 +370,7 @@ A complete, compiling reference contract lives in [`examples/amm_gate.rs`](examp
 4. **Overflow Protection**: Safe math operations with overflow checks
 5. **Time-Locked Upgrades**: Contract WASM upgrades require a mandatory delay (≥48 h) with a public proposal anyone can inspect and an admin veto — see [Upgrade Governance](#upgrade-governance)
 6. **Submission Rate Limiting**: A configurable per-`(wallet, asset_pair)` cooldown (default 1 h) bounds how often the service account can overwrite a score — see [Rate Limiting](#rate-limiting)
+7. **Score Attestation**: An opt-in secp256k1 signature over the score payload lets the off-chain pipeline vouch for its contents independent of `require_auth` — see [Score Attestation](#score-attestation)
 
 ## Testing
 
@@ -433,6 +531,7 @@ pub struct RiskScore {
 | `initialize(admin, service)` | deployer | admin (one-time) | deployment tooling only |
 | `submit_score(wallet, asset_pair, score, benford_flag, ml_flag, timestamp, confidence)` | LedgerLens service account | `service.require_auth()` | **`api`** — writes scores produced by `core` |
 | `get_score(wallet, asset_pair)` | anyone | none (read-only) | **`api`**, **`dashboard`** (via api), and any third-party Soroban contract that wants to gate on LedgerLens risk |
+| `get_score_count(wallet, asset_pair)` | anyone | none (read-only) | **`api`** — detects newly monitored vs. long-history wallets |
 | `set_service(new_service)` | admin | `admin.require_auth()` | ops/admin tooling for key rotation |
 | `get_admin()` / `get_service()` | anyone | none (read-only) | ops tooling, `api` health checks |
 
